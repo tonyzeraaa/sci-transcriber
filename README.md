@@ -1,108 +1,190 @@
-# Sci-Transcriber
+<p align="center">
+  <img src="assets/logo.svg" width="76" height="76" alt="Sci-Transcriber logo" />
+</p>
 
-Plugin Nível 3 (**Skill + Subagente Paralelo + Servidor MCP Local + Painel Visual MCP App**) para transcrição científica de alta fidelidade, tradução técnica, reconstrução automática de layout (**Motor Camaleão**) e extração seletiva a partir de PDFs digitais ou escaneados.
+<h1 align="center">Sci-Transcriber</h1>
 
-Feito para grupos de pesquisa: **custo zero de API embutida** (usa os modelos já disponíveis na ferramenta de IA do usuário), roda leve em notebooks modestos (CPU local + KaTeX offline + Chrome/Edge já instalado) e mantém toda a lógica em um núcleo Python limpo pronto também para evoluir para um futuro app desktop `.exe` (BYOK).
-
----
-
-## O que o Plugin Faz
-
-### Motor Camaleão (Identificação e Reconstrução Automática de Layout)
-Antes de gastar qualquer token de IA, o `inspect_pdf` faz um Raio-X estrutural do PDF em milissegundos e configura automaticamente:
-- **Gênero e layout**: `ieee-2col`, `paper-2col`, `paper-1col`, `book`, `prose`, `manual`, `datasheet`, `report`, `slides` (16:9 / 4:3 horizontal) e `slides-handout` (apostila vertical);
-- **Geometria real**: tamanho físico da página (`A4`, `Letter`, formato livro, paisagem), margens, largura dinâmica de figuras e tipografia predominante (serifada vs. sem serifa);
-- **Cores inteligentes**: preserva figuras/gráficos coloridos automaticamente e aplica compressão lossless `DeviceGray` em documentos monocromáticos/escaneados P&B.
-
-### 6 Modos de Operação para Pesquisa
-1. **Documento Completo Fiel**: transcrição ou tradução técnica completa (com suporte a livros inteiros em lotes paralelos via `checkpoint.json` + Capa/Sumário clicável/Bookmarks).
-2. **Apenas Figuras e Diagramas (300 DPI)**: extração instantânea local (zero tokens de IA) gerando `assets/`, `figuras.md` e `figuras.pdf`.
-3. **Folha de Fórmulas (*Formula Sheet*)**: extrai apenas páginas matemáticas e gera `formulas.md`, `formulas.pdf` e **`formulas.tex`** pronto para Overleaf.
-4. **Tabelas e Dados Numéricos (`.csv` + `.md`)**: estratégia dupla que captura grades e tabelas acadêmicas `booktabs` (sem linhas verticais), exportando `.csv` em `UTF-8-BOM` (`,` ou `;` para Excel/Python/Origin).
-5. **Fichamento Técnico (*Paper Digest*)**: resumo estruturado de 2–4 páginas com equações-chave e principais figuras embutidas.
-6. **Kit Bibliográfico (`BibTeX` + Glossário)**: gera `referencias.bib` validado e mantém glossário técnico em 2 camadas (glossário global do laboratório + glossário por documento).
+<p align="center">
+  <strong>Plugin científico multimodal (MCP + Painel Visual Studio + Motor Camaleão)</strong><br/>
+  Transcreve, traduz e extrai figuras, fórmulas em LaTeX, tabelas em CSV, fichamentos e BibTeX de PDFs digitais ou escaneados — rodando leve na CPU local, sem nenhuma chave de API embutida.
+</p>
 
 ---
 
-## Pré-requisitos (PC do Pesquisador)
+## O que você precisa fazer para começar (Passo a Passo)
 
-1. **Python 3.10+** instalado no sistema (`py -3` no Windows ou `python3` no macOS/Linux).
-2. **Navegador Chromium** (no Windows 10/11 o **Microsoft Edge** já vem instalado e é detectado automaticamente; Google Chrome/Chromium também funcionam).
-3. **Dependências Python** (instalação única):
-   ```powershell
-   # Windows
-   py -m pip install pymupdf opencv-python-headless numpy pillow markdown
-   ```
-   ```bash
-   # macOS / Linux
-   python3 -m pip install pymupdf opencv-python-headless numpy pillow markdown
-   ```
-   *(Opcional para PDFs escaneados em macOS/Linux: instale `tesseract` via `brew install tesseract` ou `apt install tesseract-ocr`. No Windows, o OCR nativo `Windows.Media.Ocr` já funciona sem instalar nada!)*
+> **Tempo estimado:** ~3 minutos (feito apenas 1 vez no computador).  
+> **Custo:** zero chaves de API extras — o plugin usa o modelo de IA que você já tem no **Antigravity**, **Claude**, **Codex** ou **Cursor**.
+
+### Passo 1 — Verificar se você tem Python 3.10+
+Abra o terminal (**PowerShell** no Windows ou **Terminal** no macOS/Linux) e teste:
+- **Windows:** `py --version`
+- **macOS / Linux:** `python3 --version`
+
+Se aparecer Python **3.10 ou superior**, vá direto ao Passo 2.  
+Se não tiver Python instalado, baixe em https://www.python.org/downloads/ *(no instalador do Windows, marque a caixa **"Add Python to PATH"**)*.
+
+> **Navegador para gerar PDF:** no Windows 10/11 o **Microsoft Edge** já vem instalado e funciona automaticamente (Google Chrome/Chromium também funcionam).
 
 ---
 
-## Instalação por Ferramenta
+### Passo 2 — Instalar as bibliotecas locais (1 único comando)
+Essas bibliotecas fazem todo o trabalho pesado na sua CPU (leitura do PDF, recorte de figuras em 300 DPI, detecção de tabelas e montagem do PDF final):
 
-### 1. Antigravity *(Experiência Completa + Painel Visual Studio)*
-Clone o repositório diretamente para o diretório global de plugins do Antigravity:
-- **Windows (PowerShell)**:
+**Windows (PowerShell):**
+```powershell
+py -m pip install pymupdf opencv-python-headless numpy pillow markdown
+```
+
+**macOS / Linux:**
+```bash
+python3 -m pip install pymupdf opencv-python-headless numpy pillow markdown
+```
+
+*(Opcional apenas para PDFs escaneados no macOS/Linux: instale `tesseract` via `brew install tesseract` ou `sudo apt install tesseract-ocr`. No Windows, o OCR nativo do sistema já funciona sem instalar nada!)*
+
+---
+
+### Passo 3 — Instalar o Plugin no seu aplicativo de IA
+
+#### Opção A — Antigravity *(Recomendado — inclui o Painel Visual Sci-Transcriber Studio)*
+
+**Com Git (recomendado — facilita atualizar depois):**
+- **Windows (PowerShell):**
   ```powershell
   git clone https://github.com/tonyzeraaa/sci-transcriber.git "$env:USERPROFILE\.gemini\config\plugins\sci-transcriber"
   ```
-- **macOS / Linux**:
+- **macOS / Linux:**
   ```bash
   git clone https://github.com/tonyzeraaa/sci-transcriber.git ~/.gemini/config/plugins/sci-transcriber
   ```
 
-Ou registre localmente dentro de um workspace em `.agents/plugins.json`:
-```json
-{
-  "entries": [
-    { "path": ".", "include_only": ["sci-transcriber"] }
-  ]
-}
-```
-O plugin carrega automaticamente usando `agy-node` embutido (não exige Node.js global). Você pode abrir o painel interativo pelo menu lateral **`Sci-Transcriber`** ou pedindo no chat: *"Abra o painel Sci-Transcriber Studio"*.
+**Sem Git (baixando ZIP pelo navegador):**
+1. Clique no botão verde **`<> Code`** aqui no topo do GitHub → **`Download ZIP`**.
+2. Extraia o ZIP e renomeie a pasta extraída de `sci-transcriber-main` para **`sci-transcriber`**.
+3. Mova essa pasta para:
+   - **Windows:** `C:\Users\<SeuUsuario>\.gemini\config\plugins\sci-transcriber`
+   - **macOS / Linux:** `~/.gemini/config/plugins/sci-transcriber`
 
-### 2. Claude Code / Claude Desktop
-O repositório já inclui `.mcp.json` e `skills/sci-transcriber/SKILL.md`.
-- No **Claude Code**, instale a pasta como plugin ou adicione o servidor MCP em `.mcp.json` apontando para `bin/launch_mcp.cjs`.
-- No **Claude Desktop**, adicione em `claude_desktop_config.json`:
-```json
-{
-  "mcpServers": {
-    "sci_transcriber_mcp": {
-      "command": "node",
-      "args": ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
-    }
-  }
-}
-```
+> **Pronto!** O Antigravity reconhece o plugin automaticamente (não precisa instalar Node.js nem reiniciar).
 
-### 3. Codex CLI
-Adicione em `~/.codex/config.toml`:
-```toml
-[mcp_servers.sci_transcriber_mcp]
-command = "node"
-args = ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
-```
+#### Opção B — Outras ferramentas (Claude Code, Claude Desktop, Codex CLI, Cursor)
+> *Observação:* nessas ferramentas é necessário ter o **Node.js** instalado (`https://nodejs.org/`).
 
-### 4. Cursor
-Adicione em `.cursor/mcp.json`:
-```json
-{
-  "mcpServers": {
-    "sci_transcriber_mcp": {
-      "command": "node",
-      "args": ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
-    }
-  }
-}
-```
+1. Clone ou baixe este repositório em uma pasta fixa do seu computador (ex.: `C:\ferramentas\sci-transcriber` ou `~/sci-transcriber`).
+2. Adicione o servidor MCP conforme a sua ferramenta:
+   - **Claude Desktop** (`claude_desktop_config.json`):
+     ```json
+     {
+       "mcpServers": {
+         "sci_transcriber_mcp": {
+           "command": "node",
+           "args": ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
+         }
+       }
+     }
+     ```
+   - **Claude Code**: o repositório já traz `.mcp.json` e `skills/sci-transcriber/SKILL.md` prontos para carregar como plugin.
+   - **Codex CLI** (`~/.codex/config.toml`):
+     ```toml
+     [mcp_servers.sci_transcriber_mcp]
+     command = "node"
+     args = ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
+     ```
+   - **Cursor** (`.cursor/mcp.json`):
+     ```json
+     {
+       "mcpServers": {
+         "sci_transcriber_mcp": {
+           "command": "node",
+           "args": ["/caminho/para/sci-transcriber/bin/launch_mcp.cjs"]
+         }
+       }
+     }
+     ```
 
 ---
 
-## Estrutura do Projeto
+### Passo 4 — Como usar no dia a dia
+
+Coloque o(s) PDF(s) na pasta do seu projeto (por exemplo, dentro de uma pasta `input/` ou na raiz do workspace) e escolha como prefere operar:
+
+#### 1) Pelo Painel Visual **Sci-Transcriber Studio** *(no Antigravity)*
+- Clique no botão **`+`** do painel lateral (ou no ícone na barra lateral) e escolha **`Sci-Transcriber`** — ou escreva no chat:
+  > *"Abra o painel Sci-Transcriber Studio"*
+- Selecione o PDF e clique em **Inspecionar** para ver o **Raio-X do Motor Camaleão** (detecta automaticamente se é artigo 2 colunas, livro, manual, lista de exercícios ou slides, tamanho da página, cores, matemática e capítulos).
+- Escolha o modo desejado, idioma de saída, páginas/capítulos e glossário técnico, e clique em **▶ Executar no Chat** *(ou **⚡ Executar Localmente** nos modos de 0 tokens)*.
+
+#### 2) Direto pelo Chat (exemplos prontos para copiar)
+- **Traduzir artigo/manual preservando o layout original:**
+  > *"Traduza `input/artigo.pdf` para português do Brasil mantendo o layout original."*
+- **Traduzir livro grande por capítulos (paralelo com retomada automática):**
+  > *"Planeje `input/livro.pdf` e traduza os capítulos 1 a 3 para PT-BR, gerando depois o PDF consolidado com sumário clicável."*
+- **Extrair apenas figuras em alta resolução (300 DPI, zero tokens de IA):**
+  > *"Extraia apenas as figuras em 300 DPI de `input/artigo.pdf` e gere o catálogo em PDF."*
+- **Gerar Folha de Fórmulas em PDF e `.tex` (Overleaf):**
+  > *"Extraia todas as equações de `input/artigo.pdf` em uma folha de fórmulas com explicação das variáveis e exporte também em `.tex`."*
+- **Extrair tabelas para Excel / Python (`.csv`):**
+  > *"Extraia as tabelas de `input/artigo.pdf` para CSV com separador ponto e vírgula."*
+- **Fazer fichamento técnico rápido (*Paper Digest*):**
+  > *"Faça um fichamento técnico em português de `input/artigo.pdf` incluindo as equações-chave e as figuras principais."*
+- **Extrair referências em BibTeX + Glossário:**
+  > *"Extraia todas as referências de `input/artigo.pdf` em BibTeX (`referencias.bib`) e monte o glossário técnico."*
+
+---
+
+## Onde ficam os arquivos gerados?
+
+Tudo é salvo organizadamente em `output/<nome-do-pdf>/` dentro do seu workspace:
+
+| Modo | Arquivos gerados |
+| :--- | :--- |
+| **1. Documento Completo** | `<doc>.md`, `<doc>.pdf`, `assets/` (figuras 300 DPI). Para livros: `chapters/`, `checkpoint.json`, `<livro>_completo.md` e `<livro>_completo.pdf` (com Capa, Sumário clicável e Bookmarks). |
+| **2. Só Figuras (300 DPI)** | `assets/` + `figuras.md` + `figuras.pdf`. |
+| **3. Folha de Fórmulas** | `formulas.md` + `formulas.pdf` + **`formulas.tex`** (pronto para Overleaf/`pdflatex`). |
+| **4. Tabelas → CSV** | `tables/tabela_*.csv` (UTF-8-BOM para Excel/Python/Origin) + `tabelas.md`. |
+| **5. Fichamento Técnico** | `fichamento.md` + `fichamento.pdf` (com figuras principais embutidas). |
+| **6. BibTeX + Glossário** | `referencias.bib` + `glossary.json` (e glossário compartilhado do laboratório). |
+
+---
+
+## Motor Camaleão — Layouts Suportados Automaticamente
+
+O analisador local mede a geometria física, colunas, tipografia e cores do PDF original e aplica o layout correspondente:
+- **`ieee-2col` / `paper-2col`**: artigos científicos em 2 colunas com *Abstract* em largura total e referências compactas;
+- **`paper-1col`**: preprints, ArXiv, dissertações e teses;
+- **`book`**: livros técnicos/acadêmicos com recuo de 1ª linha e tabelas `booktabs`;
+- **`prose`**: texto corrido / leitura limpa;
+- **`manual` / `datasheet`**: manuais técnicos, guias do operador e datasheets com caixas de alerta e ícones inline;
+- **`report`**: relatórios técnicos e listas de exercícios;
+- **`slides` / `slides-handout`**: apresentações em PDF paisagem (16:9 / 4:3) mantidas slide a slide ou convertidas em apostila vertical.
+
+---
+
+## Como atualizar o plugin no futuro
+
+Se você instalou via `git clone`, basta rodar:
+- **Windows (PowerShell):**
+  ```powershell
+  git -C "$env:USERPROFILE\.gemini\config\plugins\sci-transcriber" pull
+  ```
+- **macOS / Linux:**
+  ```bash
+  git -C ~/.gemini/config/plugins/sci-transcriber pull
+  ```
+
+---
+
+## Solução Rápida de Problemas (FAQ)
+
+- **O painel mostra "Deps Pendentes" em vermelho:** rode o comando do Passo 2 (`py -m pip install pymupdf opencv-python-headless numpy pillow markdown`) e reabra o painel.
+- **"Python não encontrado" no Windows:** instale o Python em https://www.python.org/downloads/ (evite o atalho vazio da Microsoft Store) e reinicie o Antigravity.
+- **Quero manter certos termos técnicos em inglês na tradução (ex.: *chief ray*, *chirp*, *backpropagation*):** cadastre esses termos na aba **Glossário** do painel (marcando *"Manter termo no original"*) — eles serão respeitados automaticamente em todos os capítulos.
+- **Um livro grande parou no meio:** não precisa recomeçar! O arquivo `checkpoint.json` guarda exatamente quais lotes já terminaram; basta pedir para continuar dos lotes pendentes.
+
+---
+
+## Estrutura do Repositório
 
 ```text
 sci-transcriber/
