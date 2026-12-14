@@ -1,10 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="sci-transcriber">
-  <!-- Clean architectural instrument plate (~11% safe margin) -->
-  <rect x="16" y="16" width="96" height="96" rx="14" fill="#14171F" stroke="#3B4254" stroke-width="4"/>
-  <!-- Corner registration ticks (optical/technical instrument motif) -->
-  <path d="M28 36V28h8M100 36V28h-8M28 92v8h8M100 92v8h-8" fill="none" stroke="#64748B" stroke-width="2.5" stroke-linecap="square"/>
-  <!-- Precision geometric Sigma glyph -->
-  <path d="M44 40h40v8H56l16 16-16 16h28v8H44v-7l17-17-17-17v-7z" fill="#F1F5F9"/>
-  <!-- Subtle technical accent baseline -->
-  <rect x="44" y="95" width="40" height="4" rx="2" fill="#5B8AF5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Sci-Transcriber">
+  <defs>
+    <linearGradient id="sciGrad" x1="16" y1="14" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="68" y1="54" x2="110" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+  </defs>
+  <!-- Document base with ~11% safe margin -->
+  <path d="M26 16h44l24 24v64a8 8 0 0 1-8 8H26a8 8 0 0 1-8-8V24a8 8 0 0 1 8-8z" fill="url(#sciGrad)"/>
+  <!-- Folded corner -->
+  <path d="M70 16v18a6 6 0 0 0 6 6h18L70 16z" fill="#93C5FD" fill-opacity="0.88"/>
+  <!-- Clean scientific sigma / formula glyph -->
+  <path d="M36 44h28v7H46l12 13-12 13h18v7H36v-6l13-14-13-14v-6z" fill="#FFFFFF"/>
+  <!-- Structured layout lines -->
+  <rect x="36" y="92" width="24" height="5" rx="2.5" fill="#E0F2FE" fill-opacity="0.9"/>
+  <!-- Optical lens / inspection badge -->
+  <circle cx="88" cy="86" r="22" fill="#0F172A" stroke="#FFFFFF" stroke-width="4"/>
+  <circle cx="88" cy="86" r="13" fill="none" stroke="url(#accentGrad)" stroke-width="3.5"/>
+  <path d="M81 86h14M88 79v14" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
 </svg>
