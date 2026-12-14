@@ -1,0 +1,14 @@
+{
+  "name": "sci-transcriber",
+  "displayName": "Sci-Transcriber",
+  "version": "1.0.0",
+  "description": "Scientific PDF transcription, technical translation, automatic layout mirroring (Motor Camaleao), selective extraction (figures, formulas, CSV tables, digests, BibTeX), and interactive Studio UI.",
+  "logo": "assets/logo.svg",
+  "author": "Sci-Transcriber Research Group",
+  "repository": "https://github.com/tonyzeraaa/sci-transcriber",
+  "suggestedPrompts": [
+    "Abra o painel Sci-Transcriber Studio para inspecionar meus PDFs",
+    "Transcreva e traduza um artigo ou capítulo em PDF para PT-BR preservando o layout original",
+    "Extraia apenas as figuras em 300 DPI, fórmulas em LaTeX ou tabelas em CSV de um PDF"
+  ]
+}

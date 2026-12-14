@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sci_transcriber_mcp": {
+      "command": "agy-node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/launch_mcp.cjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

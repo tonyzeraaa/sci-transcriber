@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "sci_transcriber_mcp": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/bin/launch_mcp.cjs"
+      ]
+    }
+  }
+}

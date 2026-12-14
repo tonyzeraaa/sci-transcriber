@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sci-transcriber"
+version = "1.0.0"
+description = "High-fidelity scientific PDF transcription, technical translation, layout reconstruction (Motor Camaleao), selective extraction, and SEP-1865 MCP App Studio."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Sci-Transcriber Research Group" }
+]
+dependencies = [
+  "pymupdf>=1.24.0",
+  "opencv-python-headless>=4.8.0",
+  "numpy>=1.24.0",
+  "pillow>=10.0.0",
+  "markdown>=3.5.0",
+]
+
+[project.scripts]
+sci-transcriber-mcp = "sci_transcriber.mcp_server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sci_transcriber = [
+  "ui/*.html",
+  "vendor/katex/**/*",
+]

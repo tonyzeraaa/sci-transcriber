@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime scratch & OS files
+.temp/
+.cache/
+.DS_Store
+Thumbs.db
+*.tmp.*
+*.lock
