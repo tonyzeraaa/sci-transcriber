@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import threading
 import traceback
@@ -612,7 +613,110 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["scope", "entries"],
             },
         },
+        {
+            "name": "app_pick_pdf_file",
+            "title": "Open Native OS PDF File Picker",
+            "description": "Opens a native OS file chooser dialog for the user to select a PDF from anywhere on disk.",
+            "_meta": APP_ONLY_META,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "initial_dir": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "app_open_local_path",
+            "title": "Open Local File or Folder in OS",
+            "description": "Opens a generated file (PDF/MD/CSV) or output folder in the native OS file manager/viewer.",
+            "_meta": APP_ONLY_META,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                },
+                "required": ["path"],
+            },
+        },
     ]
+
+
+def _pick_pdf_via_os_dialog(initial_dir: str | Path | None = None) -> str | None:
+    """Opens a native OS file picker dialog in a dedicated subprocess (thread-safe)."""
+    init_path = ""
+    if initial_dir:
+        cand = Path(initial_dir).expanduser()
+        if cand.is_dir():
+            init_path = str(cand.resolve())
+
+    if sys.platform == "win32":
+        escaped_init = init_path.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Selecionar arquivo PDF — Sci-Transcriber'; "
+            "$d.Filter = 'Arquivos PDF (*.pdf)|*.pdf|Todos os arquivos (*.*)|*.*'; "
+            + (f"$d.InitialDirectory = '{escaped_init}'; " if escaped_init else "")
+            + "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            check=False,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen if chosen else None
+
+    if sys.platform == "darwin":
+        script = 'POSIX path of (choose file of type {"pdf"} with prompt "Select a PDF file")'
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen if chosen else None
+
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", "--title=Select PDF", "--file-filter=PDF files (*.pdf) | *.pdf"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+        chosen = (res.stdout or "").strip()
+        return chosen if chosen else None
+
+    # Fallback via isolated Python tkinter subprocess
+    tk_code = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askopenfilename(title='Select PDF', filetypes=[('PDF', '*.pdf')]); "
+        "print(p or '')"
+    )
+    res = subprocess.run([sys.executable, "-c", tk_code], capture_output=True, text=True, timeout=180, check=False)
+    chosen = (res.stdout or "").strip()
+    return chosen if chosen else None
+
+
+def _open_path_in_os(target_path: str | Path) -> bool:
+    """Opens a file or folder with the operating system's default handler."""
+    p = Path(target_path).expanduser().resolve()
+    if not p.exists():
+        return False
+    if sys.platform == "win32":
+        os.startfile(str(p))  # type: ignore[attr-defined]
+        return True
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(p)])
+        return True
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", str(p)])
+        return True
+    return False
 
 
 class MCPServerApp:
@@ -675,8 +779,22 @@ class MCPServerApp:
         st = read_json_safe(self.state_file, default={})
         saved_ws = st.get("workspace_dir") if isinstance(st, dict) else None
         if saved_ws and Path(saved_ws).is_dir():
-            return Path(saved_ws).resolve()
-        return self.default_workspace
+            cand = Path(saved_ws).resolve()
+            if not (cand / "plugin.json").is_file():
+                return cand
+        # If cwd is the plugin directory itself (Antigravity launches MCP with cwd=PLUGIN_ROOT),
+        # prefer the parent folder when it looks like a workspace (contains input/ or PDFs).
+        ws = self.default_workspace
+        if (ws / "plugin.json").is_file():
+            parent = ws.parent
+            if parent.is_dir() and ((parent / "input").is_dir() or any(parent.glob("*.pdf"))):
+                return parent
+            # Fallback to user's Desktop/Documents/Downloads if global plugin install
+            for home_sub in ("Desktop", "Documents", "Downloads"):
+                hp = Path.home() / home_sub
+                if hp.is_dir():
+                    return hp
+        return ws
 
     def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Executes a tool and returns `(model_text_summary, structured_content_dict)`."""
@@ -1082,6 +1200,37 @@ class MCPServerApp:
             update_glossary_file(target_file, entries, action=action)
             merged = load_two_tier_glossary(data_dir=self.data_dir, output_dir=out_dir)
             return "Glossary updated.", {"status": "updated", "glossary": merged}
+
+        if name == "app_pick_pdf_file":
+            ws = self._resolve_ws(args.get("initial_dir"))
+            init_dir = (ws / "input") if (ws / "input").is_dir() else ws
+            picked = _pick_pdf_via_os_dialog(init_dir)
+            if not picked:
+                return "File selection cancelled.", {"status": "cancelled", "pdf_path": None}
+            pdf_file = Path(picked).expanduser().resolve()
+            new_ws = pdf_file.parent.parent if pdf_file.parent.name.lower() == "input" else pdf_file.parent
+            locked_update_json(
+                self.state_file,
+                lambda cur: {
+                    **(cur if isinstance(cur, dict) else {}),
+                    "selected_pdf": str(pdf_file),
+                    "workspace_dir": str(new_ws),
+                },
+            )
+            pdfs = discover_workspace_pdfs(new_ws)
+            return f"Selected PDF: {pdf_file.name}", {
+                "status": "picked",
+                "pdf_path": str(pdf_file),
+                "workspace_dir": str(new_ws),
+                "pdfs": pdfs,
+            }
+
+        if name == "app_open_local_path":
+            ok = _open_path_in_os(args["path"])
+            return (
+                f"Opened {args['path']}" if ok else f"Could not open {args['path']}",
+                {"status": "opened" if ok else "failed", "path": args["path"]},
+            )
 
         raise KeyError(f"Unknown tool: {name}")
 

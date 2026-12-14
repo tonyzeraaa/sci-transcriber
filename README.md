@@ -110,10 +110,12 @@ python3 -m pip install pymupdf opencv-python-headless numpy pillow markdown
 Coloque o(s) PDF(s) na pasta do seu projeto (por exemplo, dentro de uma pasta `input/` ou na raiz do workspace) e escolha como prefere operar:
 
 #### 1) Pelo Painel Visual **Sci-Transcriber Studio** *(no Antigravity)*
-- Clique no botão **`+`** do painel lateral (ou no ícone na barra lateral) e escolha **`Sci-Transcriber`** — ou escreva no chat:
-  > *"Abra o painel Sci-Transcriber Studio"*
-- Selecione o PDF e clique em **Inspecionar** para ver o **Raio-X do Motor Camaleão** (detecta automaticamente se é artigo 2 colunas, livro, manual, lista de exercícios ou slides, tamanho da página, cores, matemática e capítulos).
-- Escolha o modo desejado, idioma de saída, páginas/capítulos e glossário técnico, e clique em **▶ Executar no Chat** *(ou **⚡ Executar Localmente** nos modos de 0 tokens)*.
+- **Para iniciar em 1 clique (recomendado):** abra uma conversa e clique no botão **`+`** do painel lateral direito → **`Sci-Transcriber`** (ou digite no chat: *"Abra o painel Sci-Transcriber Studio"*).
+- **Pela barra lateral esquerda (`Sci-Transcriber`):** também abre o painel completo; nos modos de extração local (*Só Figuras* e *Tabelas → CSV*) roda na hora com **0 tokens**, e nos modos com IA basta clicar em **Copiar Comando** e colar em **`+ New Conversation`**.
+- Dentro do painel:
+  1. Clique em **📁 Escolher PDF...** para selecionar qualquer arquivo PDF do seu computador (ou escolha na lista automática da pasta).
+  2. Veja o **Raio-X do Motor Camaleão** e escolha o modo desejado, idioma de saída, páginas/capítulos e glossário.
+  3. Clique em **▶ Iniciar Transcrição no Chat** *(ou **⚡ Extrair Agora** nos modos locais)*.
 
 #### 2) Direto pelo Chat (exemplos prontos para copiar)
 - **Traduzir artigo/manual preservando o layout original:**
