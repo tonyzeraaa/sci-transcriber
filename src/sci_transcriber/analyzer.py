@@ -64,9 +64,17 @@ SANS_FONT_RE = re.compile(
 )
 UNICODE_MATH_RE = re.compile(r"[∫∑∏√±≈≃≠≤≥×÷→←↔⇒⇔∂∇∞∈∉⊂⊃∪∩∀∃λμπνθϕφψωαβγδϵεΔΣΩ]")
 CAPTION_FIG_RE = re.compile(
-    r"^\s*(?:Fig\.?|FIG\.?|Figure|FIGURE|Figura|FIGURA|Diagrama|DIAGRAMA|Diagram|DIAGRAM|Esquema|ESQUEMA|Scheme|SCHEME)\s*[0-9A-Za-z]"
+    r"^\s*(?i:(?:(?:Supplementary|Supp\.?|Extended\s+Data|Extended|Appendix|Additional|Online)\s+)?"
+    r"(?:Fig\.?|Figure|Figura|Diagrama|Diagram|Esquema|Scheme|Abb\.?|Abbildung)"
+    r"(?:\s+(?:Suplementar|Complementar|Adicional))?"
+    r"\s*(?:S|E|A)?\s*[0-9IVXLC]+[A-Za-z]?)"
+    r"(?:\s*(?:[|:.\-–—()]|$)|\s+(?!(?i:show|shows|showing|is|are|was|were|has|have|had|can|will|may|and|or|in|on|at|of|for|to|with|from|by|illustrat|demonstrat|present|depict|compar|plot|display|indicat|represen|reveal|confirm|summariz|mostra|mostram|ilustra|apresenta|exibe)\b)[A-ZÁÉÍÓÚÂÊÔÃÕÇÄÖÜ0-9(])"
 )
-CAPTION_TABLE_RE = re.compile(r"^\s*(?:Table|Tabela|Quadro|Tab\.?)\s*[0-9IVXLC]", re.IGNORECASE)
+CAPTION_TABLE_RE = re.compile(
+    r"^\s*(?:(?:Supplementary|Supp\.?|Extended\s+Data|Appendix)\s+)?(?:Table|Tabela|Quadro|Tab\.?)"
+    r"(?:\s+Suplementar)?\s*(?:S|A)?\s*[0-9IVXLC]",
+    re.IGNORECASE,
+)
 CAPTION_LISTING_RE = re.compile(r"^\s*(?:Listing|Listagem|Algorithm|Algoritmo)\b", re.IGNORECASE)
 
 GENRE_LABELS: dict[str, tuple[str, str]] = {
@@ -1153,6 +1161,458 @@ def _rect_iou(a: Any, b: Any) -> float:
     return inter_area / max(1e-6, union_area)
 
 
+def _collect_caption_block_lines(
+    anchor_cap: dict[str, Any],
+    all_lines: list[dict[str, Any]],
+    col_min_x: float,
+    col_max_x: float,
+    img_h: int,
+    max_lines: int = 24,
+) -> list[dict[str, Any]]:
+    """Returns all consecutive lines belonging to a multi-line caption block."""
+    sorted_below = sorted(
+        [
+            ln
+            for ln in all_lines
+            if ln is not anchor_cap
+            and ln["y"] >= anchor_cap["y"] + max(2, int(anchor_cap["h"] * 0.45))
+            and (ln["x"] + ln["w"]) >= col_min_x
+            and ln["x"] <= col_max_x
+        ],
+        key=lambda ln: (ln["y"], ln["x"]),
+    )
+    collected = [anchor_cap]
+    prev_bot = anchor_cap["y"] + anchor_cap["h"]
+    prev_h = max(8, anchor_cap["h"])
+    max_gap = max(14, int(prev_h * 0.95), int(img_h * 0.013))
+
+    for ln in sorted_below:
+        if len(collected) >= max_lines:
+            break
+        gap = ln["y"] - prev_bot
+        if gap > max_gap:
+            break
+        txt = ln.get("text", "").strip()
+        if not txt:
+            break
+        if CAPTION_FIG_RE.search(txt) or CAPTION_TABLE_RE.search(txt) or CAPTION_LISTING_RE.search(txt):
+            break
+        if ln["h"] > prev_h * 1.28:
+            break
+        collected.append(ln)
+        prev_bot = max(prev_bot, ln["y"] + ln["h"])
+
+    return collected
+
+
+def _merge_composite_digital_figures(
+    dedup_figs: list[dict[str, Any]],
+    native_lines: list[dict[str, Any]],
+    visible_drawings: list[Any],
+    pw: float,
+    ph: float,
+    img_w: int,
+    img_h: int,
+) -> list[dict[str, Any]]:
+    """
+    Fuses fragmented multi-panel sub-figures (`a, b, c...`, colorbars, inset plots) belonging
+    to the same figure caption (or forming a tight multi-panel grid without intervening prose)
+    and expands plot bounds to capture adjacent panel letters, tick numbers, and axis titles
+    while strictly respecting caption and prose boundaries.
+    """
+    if not dedup_figs:
+        return dedup_figs
+
+    inline_figs = [f for f in dedup_figs if f.get("is_inline_icon")]
+    main_figs = [f for f in dedup_figs if not f.get("is_inline_icon")]
+    if not main_figs:
+        return dedup_figs
+
+    inv_w = 1000.0 / max(1.0, float(img_w))
+    inv_h = 1000.0 / max(1.0, float(img_h))
+
+    norm_lines: list[dict[str, Any]] = []
+    for ln in native_lines:
+        txt = ln.get("text", "").strip()
+        if not txt:
+            continue
+        x0 = ln["x"] * inv_w
+        y0 = ln["y"] * inv_h
+        x1 = (ln["x"] + ln["w"]) * inv_w
+        y1 = (ln["y"] + ln["h"]) * inv_h
+        norm_lines.append(
+            {
+                "raw": ln,
+                "id": id(ln),
+                "text": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "w": x1 - x0,
+                "h": y1 - y0,
+            }
+        )
+
+    # 1. Build multi-line figure caption blocks and table caption barriers
+    cap_blocks: list[dict[str, Any]] = []
+    cap_line_ids: set[int] = set()
+    table_barriers_y: list[tuple[float, float, float, float]] = []
+
+    for nl in norm_lines:
+        txt = nl["text"]
+        if nl["id"] in cap_line_ids:
+            continue
+        if CAPTION_TABLE_RE.search(txt):
+            table_barriers_y.append((nl["y0"], nl["y1"], nl["x0"], nl["x1"]))
+            continue
+        if CAPTION_FIG_RE.search(txt) or CAPTION_LISTING_RE.search(txt):
+            is_wide = nl["w"] > 460.0 or (nl["x0"] < 465.0 and nl["x1"] > 535.0)
+            if is_wide:
+                c_min_x, c_max_x = 0.0, float(img_w)
+            elif (nl["x0"] + nl["x1"]) / 2.0 < 500.0:
+                c_min_x, c_max_x = 0.0, img_w * 0.52
+            else:
+                c_min_x, c_max_x = img_w * 0.48, float(img_w)
+            blk_raw = _collect_caption_block_lines(nl["raw"], native_lines, c_min_x, c_max_x, img_h)
+            blk_ids = {id(r) for r in blk_raw}
+            cap_line_ids.update(blk_ids)
+            bx0 = min(r["x"] * inv_w for r in blk_raw)
+            by0 = min(r["y"] * inv_h for r in blk_raw)
+            bx1 = max((r["x"] + r["w"]) * inv_w for r in blk_raw)
+            by1 = max((r["y"] + r["h"]) * inv_h for r in blk_raw)
+            full_w = (bx1 - bx0) > 460.0 or (bx0 < 465.0 and bx1 > 535.0)
+            cap_hint = _collect_multiline_caption(nl["raw"], native_lines, c_min_x, c_max_x, img_h)
+            cap_blocks.append(
+                {
+                    "anchor_id": nl["id"],
+                    "y0": by0,
+                    "y1": by1,
+                    "x0": bx0,
+                    "x1": bx1,
+                    "is_full_width": full_w,
+                    "caption_hint": cap_hint,
+                }
+            )
+
+    # 2. Classify margin noise vs. real body prose / section headings vs. plot annotations
+    heading_re = re.compile(
+        r"^(?:(?:Supplementary\s+Note|Nota\s+Suplementar|Chapter|Cap[ií]tulo|Section|Se[cç][aã]o|Appendix|Ap[eê]ndice)\b"
+        r"|(?:Abstract|Resumo|Introduction|Introdu[cç][aã]o|Methods|M[eé]todos|Results|Resultados|Discussion|Discuss[aã]o|References|Refer[eê]ncias|Bibliography)\s*$)",
+        re.IGNORECASE,
+    )
+    word_re = re.compile(r"[A-Za-zÀ-ÿ]{2,}")
+
+    def _inside_any_fig(nl: dict[str, Any]) -> bool:
+        cx = (nl["x0"] + nl["x1"]) / 2.0
+        cy = (nl["y0"] + nl["y1"]) / 2.0
+        for mf in main_figs:
+            fy0, fx0, fy1, fx1 = mf["box_2d"]
+            if (fy0 - 4.0) <= cy <= (fy1 + 4.0) and (fx0 - 4.0) <= cx <= (fx1 + 4.0):
+                return True
+        return False
+
+    prose_lines: list[dict[str, Any]] = []
+    plot_label_lines: list[dict[str, Any]] = []
+    for nl in norm_lines:
+        if nl["id"] in cap_line_ids:
+            continue
+        if any(abs(nl["y0"] - ty0) < 2.0 and abs(nl["x0"] - tx0) < 2.0 for ty0, _ty1, tx0, _tx1 in table_barriers_y):
+            continue
+        is_margin = nl["y1"] <= 50.0 or (nl["y0"] >= 885.0 and len(nl["text"]) <= 10)
+        if is_margin:
+            continue
+        if _inside_any_fig(nl):
+            plot_label_lines.append(nl)
+            continue
+        alpha_words = len(word_re.findall(nl["text"]))
+        is_prose = (nl["w"] >= 225.0 and len(nl["text"]) >= 32 and alpha_words >= 4) or bool(
+            heading_re.search(nl["text"])
+        )
+        if is_prose:
+            prose_lines.append(nl)
+        else:
+            plot_label_lines.append(nl)
+
+    def _horiz_overlap(ax0: float, ax1: float, bx0: float, bx1: float) -> float:
+        inter = min(ax1, bx1) - max(ax0, bx0)
+        if inter <= 0.0:
+            return 0.0
+        return inter / max(1.0, min(ax1 - ax0, bx1 - bx0))
+
+    def _vert_overlap(ay0: float, ay1: float, by0: float, by1: float) -> float:
+        inter = min(ay1, by1) - max(ay0, by0)
+        if inter <= 0.0:
+            return 0.0
+        return inter / max(1.0, min(ay1 - ay0, by1 - by0))
+
+    def _has_barrier_between(y_top: float, y_bot: float, x_left: float, x_right: float, ignore_cb: Any = None) -> bool:
+        if y_bot <= y_top + 2.0:
+            return False
+        for pl in prose_lines:
+            cy = (pl["y0"] + pl["y1"]) / 2.0
+            if (y_top + 2.0) < cy < (y_bot - 2.0) and _horiz_overlap(x_left, x_right, pl["x0"], pl["x1"]) > 0.15:
+                return True
+        for cb in cap_blocks:
+            if cb is ignore_cb:
+                continue
+            if (y_top + 2.0) < cb["y0"] < (y_bot - 2.0) and _horiz_overlap(x_left, x_right, cb["x0"], cb["x1"]) > 0.15:
+                return True
+        for ty0, _ty1, tx0, tx1 in table_barriers_y:
+            if (y_top + 2.0) < ty0 < (y_bot - 2.0) and _horiz_overlap(x_left, x_right, tx0, tx1) > 0.15:
+                return True
+        return False
+
+    # 3. Assign each non-inline figure to its nearest compatible caption block (below preferred)
+    fig_to_cb: dict[int, int] = {}
+    for idx, fig in enumerate(main_figs):
+        fy0, fx0, fy1, fx1 = fig["box_2d"]
+        best_cb_idx: int | None = None
+        best_dist = 1e9
+        for cb_idx, cb in enumerate(cap_blocks):
+            if not cb["is_full_width"]:
+                cb_cx = (cb["x0"] + cb["x1"]) / 2.0
+                if cb_cx < 500.0 and fx1 > 535.0:
+                    continue
+                if cb_cx >= 500.0 and fx0 < 465.0:
+                    continue
+            if fy1 <= cb["y0"] + 16.0 and (cb["y0"] - fy1) <= 480.0:
+                span_x0 = min(fx0, cb["x0"])
+                span_x1 = max(fx1, cb["x1"])
+                if not _has_barrier_between(fy1, cb["y0"], span_x0, span_x1, ignore_cb=cb):
+                    dist = max(0.0, cb["y0"] - fy1)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_cb_idx = cb_idx
+        if best_cb_idx is not None:
+            fig_to_cb[idx] = best_cb_idx
+
+    # 4. Build union-find clusters of sub-figures belonging to the same composite figure
+    n_figs = len(main_figs)
+    parent = list(range(n_figs))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(i: int, j: int) -> None:
+        ri, rj = _find(i), _find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    by_cb: dict[int, list[int]] = {}
+    for f_idx, cb_idx in fig_to_cb.items():
+        by_cb.setdefault(cb_idx, []).append(f_idx)
+
+    for cb_idx, f_indices in by_cb.items():
+        if len(f_indices) < 2:
+            continue
+        cb = cap_blocks[cb_idx]
+        for a_pos in range(len(f_indices)):
+            for b_pos in range(a_pos + 1, len(f_indices)):
+                ia, ib = f_indices[a_pos], f_indices[b_pos]
+                ay0, ax0, ay1, ax1 = main_figs[ia]["box_2d"]
+                by0, bx0, by1, bx1 = main_figs[ib]["box_2d"]
+                if not _has_barrier_between(min(ay1, by1), max(ay0, by0), min(ax0, bx0), max(ax1, bx1), ignore_cb=cb):
+                    _union(ia, ib)
+
+    for i in range(n_figs):
+        for j in range(i + 1, n_figs):
+            cbi = fig_to_cb.get(i)
+            cbj = fig_to_cb.get(j)
+            if cbi is not None and cbj is not None and cbi != cbj:
+                continue
+            ay0, ax0, ay1, ax1 = main_figs[i]["box_2d"]
+            by0, bx0, by1, bx1 = main_figs[j]["box_2d"]
+            h_gap = max(0.0, max(ax0, bx0) - min(ax1, bx1))
+            v_gap = max(0.0, max(ay0, by0) - min(ay1, by1))
+            v_ov = _vert_overlap(ay0, ay1, by0, by1)
+            h_ov = _horiz_overlap(ax0, ax1, bx0, bx1)
+            close_grid = (
+                (h_gap <= 75.0 and v_ov >= 0.35)
+                or (v_gap <= 52.0 and h_ov >= 0.35)
+                or (h_gap <= 18.0 and v_gap <= 18.0)
+            )
+            if not close_grid:
+                continue
+            shared_cb = cap_blocks[cbi] if (cbi is not None and cbi == cbj) else None
+            if shared_cb is None and prose_lines:
+                a_left, b_right = ax1 <= 505.0, bx0 >= 495.0
+                b_left, a_right = bx1 <= 505.0, ax0 >= 495.0
+                if (a_left and b_right) or (b_left and a_right):
+                    continue
+            if not _has_barrier_between(min(ay1, by1), max(ay0, by0), min(ax0, bx0), max(ax1, bx1), ignore_cb=shared_cb):
+                _union(i, j)
+
+    groups_map: dict[int, list[int]] = {}
+    for idx in range(n_figs):
+        groups_map.setdefault(_find(idx), []).append(idx)
+
+    norm_drawings: list[tuple[float, float, float, float]] = []
+    for dr in visible_drawings:
+        dy0 = dr.y0 * 1000.0 / ph
+        dx0 = dr.x0 * 1000.0 / pw
+        dy1 = dr.y1 * 1000.0 / ph
+        dx1 = dr.x1 * 1000.0 / pw
+        if (dx1 - dx0) > 700.0 and (dy1 - dy0) < 3.5:
+            continue
+        norm_drawings.append((dy0, dx0, dy1, dx1))
+
+    prelim_groups: list[dict[str, Any]] = []
+    for member_indices in groups_map.values():
+        gy0 = min(main_figs[i]["box_2d"][0] for i in member_indices)
+        gx0 = min(main_figs[i]["box_2d"][1] for i in member_indices)
+        gy1 = max(main_figs[i]["box_2d"][2] for i in member_indices)
+        gx1 = max(main_figs[i]["box_2d"][3] for i in member_indices)
+        cb_candidates = [fig_to_cb[i] for i in member_indices if i in fig_to_cb]
+        cb_idx = cb_candidates[0] if cb_candidates else None
+        prelim_groups.append(
+            {
+                "members": member_indices,
+                "box": [gy0, gx0, gy1, gx1],
+                "cb_idx": cb_idx,
+            }
+        )
+
+    merged_main_figs: list[dict[str, Any]] = []
+    for g_idx, grp in enumerate(prelim_groups):
+        members = grp["members"]
+        gy0, gx0, gy1, gx1 = grp["box"]
+        cb_idx = grp["cb_idx"]
+        cb = cap_blocks[cb_idx] if cb_idx is not None else None
+
+        is_multi = len(members) > 1
+        has_vector = any(main_figs[i].get("extract_mode") != "native_pixmap" for i in members)
+
+        is_col_fig = (gx1 - gx0) <= 485.0 and (cb is None or not cb["is_full_width"])
+        if is_col_fig:
+            if (gx0 + gx1) / 2.0 < 500.0:
+                fence_x0 = max(35.0, min(gx0, cb["x0"] if cb else gx0) - 25.0)
+                fence_x1 = min(498.0, max(gx1, cb["x1"] if cb else gx1) + 25.0)
+            else:
+                fence_x0 = max(502.0, min(gx0, cb["x0"] if cb else gx0) - 25.0)
+                fence_x1 = min(965.0, max(gx1, cb["x1"] if cb else gx1) + 25.0)
+        else:
+            fence_x0 = max(35.0, min(gx0 - 65.0, (cb["x0"] - 16.0) if cb else gx0 - 65.0))
+            fence_x1 = min(965.0, max(gx1 + 65.0, (cb["x1"] + 16.0) if cb else gx1 + 65.0))
+
+        upper_limit = max(42.0, gy0 - 48.0)
+        lower_limit = min(955.0, (cb["y0"] - 2.5) if (cb and cb["y0"] >= gy1 - 12.0) else (gy1 + 46.0))
+
+        for pl in prose_lines:
+            if _horiz_overlap(fence_x0, fence_x1, pl["x0"], pl["x1"]) > 0.12:
+                if pl["y1"] <= gy0 + 4.0:
+                    upper_limit = max(upper_limit, pl["y1"] + 4.0)
+                elif pl["y0"] >= gy1 - 4.0:
+                    lower_limit = min(lower_limit, pl["y0"] - 4.0)
+
+        for o_cb in cap_blocks:
+            if _horiz_overlap(fence_x0, fence_x1, o_cb["x0"], o_cb["x1"]) > 0.12:
+                if o_cb["y1"] <= gy0 + 6.0:
+                    upper_limit = max(upper_limit, o_cb["y1"] + 4.0)
+                elif o_cb["y0"] >= gy1 - 12.0:
+                    lower_limit = min(lower_limit, o_cb["y0"] - 2.5)
+
+        for ty0, ty1, tx0, tx1 in table_barriers_y:
+            if _horiz_overlap(fence_x0, fence_x1, tx0, tx1) > 0.12:
+                if ty1 <= gy0 + 6.0:
+                    upper_limit = max(upper_limit, ty1 + 4.0)
+                elif ty0 >= gy1 - 6.0:
+                    lower_limit = min(lower_limit, ty0 - 3.5)
+
+        for o_idx, o_grp in enumerate(prelim_groups):
+            if o_idx == g_idx:
+                continue
+            oy0, ox0, oy1, ox1 = o_grp["box"]
+            if _horiz_overlap(fence_x0, fence_x1, ox0, ox1) > 0.15:
+                if oy1 <= gy0 + 4.0:
+                    upper_limit = max(upper_limit, oy1 + 4.0)
+                elif oy0 >= gy1 - 4.0:
+                    lower_limit = min(lower_limit, oy0 - 4.0)
+
+        ny0, nx0, ny1, nx1 = gy0, gx0, gy1, gx1
+        absorbed_extra = False
+
+        if is_multi or has_vector or cb is not None:
+            drw_y_min = max(upper_limit, gy0 - 25.0)
+            for dy0, dx0, dy1, dx1 in norm_drawings:
+                if dy0 >= drw_y_min and dy1 <= lower_limit and dx0 >= fence_x0 and dx1 <= fence_x1:
+                    if dy0 < ny0 or dx0 < nx0 or dy1 > ny1 or dx1 > nx1:
+                        ny0 = min(ny0, dy0)
+                        nx0 = min(nx0, dx0)
+                        ny1 = max(ny1, dy1)
+                        nx1 = max(nx1, dx1)
+                        absorbed_extra = True
+
+            for lbl in plot_label_lines:
+                if (
+                    lbl["y0"] >= upper_limit
+                    and lbl["y1"] <= lower_limit
+                    and lbl["x0"] >= fence_x0
+                    and lbl["x1"] <= fence_x1
+                ):
+                    if lbl["y0"] < ny0 or lbl["x0"] < nx0 or lbl["y1"] > ny1 or lbl["x1"] > nx1:
+                        ny0 = min(ny0, lbl["y0"])
+                        nx0 = min(nx0, lbl["x0"])
+                        ny1 = max(ny1, lbl["y1"])
+                        nx1 = max(nx1, lbl["x1"])
+                        absorbed_extra = True
+
+        if is_multi or absorbed_extra:
+            pad = 2.8
+            ny0 = round(min(gy0, max(upper_limit, ny0 - pad)), 1)
+            nx0 = round(max(12.0, nx0 - pad), 1)
+            hard_bot = (cb["y0"] - 2.2) if (cb and cb["y0"] >= gy1 - 12.0) else min(985.0, lower_limit)
+            if hard_bot >= ny0 + 15.0:
+                ny1 = round(min(hard_bot, ny1 + pad), 1)
+            else:
+                ny1 = round(min(985.0, ny1 + pad), 1)
+            nx1 = round(min(988.0, nx1 + pad), 1)
+
+            clip_r = pymupdf.Rect(
+                round(nx0 * pw / 1000.0, 2),
+                round(ny0 * ph / 1000.0, 2),
+                round(nx1 * pw / 1000.0, 2),
+                round(ny1 * ph / 1000.0, 2),
+            )
+            merged_main_figs.append(
+                {
+                    "box_2d": [ny0, nx0, ny1, nx1],
+                    "pdf_rect": [clip_r.x0, clip_r.y0, clip_r.x1, clip_r.y1],
+                    "caption_hint": cb["caption_hint"] if cb else "",
+                    "is_inline_icon": False,
+                    "extract_mode": "vector_composite",
+                    "xref": 0,
+                    "smask": 0,
+                    "transform": [],
+                }
+            )
+        else:
+            single = dict(main_figs[members[0]])
+            if cb and not single.get("caption_hint"):
+                single["caption_hint"] = cb["caption_hint"]
+            merged_main_figs.append(single)
+
+    surviving_inline: list[dict[str, Any]] = []
+    for inf in inline_figs:
+        iy0, ix0, iy1, ix1 = inf["box_2d"]
+        icx = (ix0 + ix1) / 2.0
+        icy = (iy0 + iy1) / 2.0
+        if any(
+            (mf["box_2d"][0] - 6.0) <= icy <= (mf["box_2d"][2] + 6.0)
+            and (mf["box_2d"][1] - 6.0) <= icx <= (mf["box_2d"][3] + 6.0)
+            for mf in merged_main_figs
+        ):
+            continue
+        surviving_inline.append(inf)
+
+    combined = merged_main_figs + surviving_inline
+    combined.sort(key=lambda f: (f["box_2d"][0], f["box_2d"][1]))
+    return combined
+
+
 def _attach_digital_spatial_captions(
     dedup_figs: list[dict[str, Any]],
     native_lines: list[dict[str, Any]],
@@ -1482,6 +1942,15 @@ def extract_digital_page_data(
         )
         accepted_rects.append(padded)
 
+    dedup_figs = _merge_composite_digital_figures(
+        dedup_figs=dedup_figs,
+        native_lines=native_lines,
+        visible_drawings=visible_drawings,
+        pw=pw,
+        ph=ph,
+        img_w=img_w,
+        img_h=img_h,
+    )
     dedup_figs.sort(key=lambda f: (f["box_2d"][0], f["box_2d"][1]))
     _attach_digital_spatial_captions(dedup_figs, native_lines, img_w, img_h)
     return native_lines, dedup_figs
@@ -2232,6 +2701,7 @@ def inspect_pdf(
             ],
         }
 
+    opt_batch_pages = recommend_optimal_batch_pages(layout_profile)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return {
         "status": "success",
@@ -2245,7 +2715,8 @@ def inspect_pdf(
         "toc_chapters": toc_chapters[:100],
         "layout_profile": layout_profile,
         "checkpoint": ckpt_summary,
-        "recommend_batch_planning": total_pages > 16,
+        "recommend_batch_planning": total_pages > max(10, opt_batch_pages + 2),
+        "recommended_max_batch_pages": opt_batch_pages,
         "elapsed_ms": elapsed_ms,
     }
 
@@ -2253,16 +2724,33 @@ def inspect_pdf(
 # =============================================================================
 # Batch Planner & Thread/Process-Safe `checkpoint.json`
 # =============================================================================
+def recommend_optimal_batch_pages(layout_profile: dict[str, Any] | None) -> int:
+    """
+    Chooses an agile parallel batch size (6-8 pages) so each worker's draft_skeleton.md
+    fits in a single read_file turn (<800 lines) and write_file finishes ~2.5x faster.
+    """
+    prof = layout_profile if isinstance(layout_profile, dict) else {}
+    mode = str(prof.get("detected_layout_mode", "book"))
+    is_dense = (
+        mode in ("ieee-2col", "paper-2col", "datasheet", "manual")
+        or bool(prof.get("has_math"))
+        or str(prof.get("document_mode", "digital")) != "digital"
+        or float(prof.get("avg_words_per_page", 400.0)) >= 480.0
+    )
+    return 6 if is_dense else 8
+
+
 def plan_pdf_batches(
     pdf_path: str | Path,
-    max_batch_pages: int = 12,
+    max_batch_pages: int | None = None,
     output_dir: str | Path | None = None,
     lang: str = "orig",
     checkpoint_path: str | Path | None = None,
     workspace_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """
-    Slices large PDFs into `<= max_batch_pages` batches via native TOC (cleaned of `\\x00`),
+    Slices PDFs into agile `<= max_batch_pages` parallelizable batches (adaptive default: 6
+    pages for dense 2-col/math/scanned PDFs, 8 pages for light prose/slides) via native TOC,
     chapter heading heuristics, or uniform chunks, keeping batch scratch inside workspace
     at `<output_dir>/.temp/<batch_id>` and writing `checkpoint.json` + `layout_profile.json`
     atomically under `file_lock`.
@@ -2272,7 +2760,6 @@ def plan_pdf_batches(
     if not pdf_file.is_file():
         raise FileNotFoundError(f"PDF file not found: {pdf_file}")
 
-    max_batch_pages = max(1, int(max_batch_pages))
     bdir = (
         Path(output_dir).expanduser().resolve()
         if output_dir
@@ -2288,6 +2775,11 @@ def plan_pdf_batches(
 
     inspection = inspect_pdf(pdf_file, workspace_dir=workspace_dir, output_dir=bdir)
     atomic_write_json(bdir / "layout_profile.json", inspection["layout_profile"])
+
+    if max_batch_pages is None or int(max_batch_pages) <= 0:
+        max_batch_pages = recommend_optimal_batch_pages(inspection["layout_profile"])
+    else:
+        max_batch_pages = max(1, int(max_batch_pages))
 
     clean_lang = (lang or "").strip()
     suffix = (
@@ -2413,13 +2905,25 @@ def plan_pdf_batches(
                     }
                 )
 
+        det_mode = inspection["layout_profile"]["detected_layout_mode"]
+        has_real_chapters = has_toc or any(b.get("chapter_num") is not None for b in batches)
+        continuous_flow_rec = (not has_real_chapters) and det_mode in (
+            "ieee-2col",
+            "paper-2col",
+            "paper-1col",
+            "prose",
+            "report",
+            "datasheet",
+        )
         plan = {
             "status": "planned",
             "pdf": str(pdf_file),
             "output_dir": str(bdir),
             "total_pages": total_pages,
             "has_native_toc": has_toc,
-            "detected_layout_mode": inspection["layout_profile"]["detected_layout_mode"],
+            "has_real_chapters": has_real_chapters,
+            "continuous_flow_recommended": continuous_flow_rec,
+            "detected_layout_mode": det_mode,
             "max_batch_pages": max_batch_pages,
             "total_batches": len(batches),
             "done_batches": sum(1 for b in batches if b["status"] == "done"),

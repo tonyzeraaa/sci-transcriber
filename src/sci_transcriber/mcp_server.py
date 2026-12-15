@@ -111,9 +111,10 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "name": "plan_document_batches",
             "title": "Plan Document Batches",
             "description": (
-                "Plans safe parallelizable chapter/page batches (<= max_batch_pages, default 12) for books "
-                "or long documents (> 16 pages) using native TOC or chapter heading heuristics. Writes "
-                "locked idempotent checkpoint.json and layout_profile.json inside output_dir."
+                "Plans agile parallelizable chapter/page batches (adaptive default: 6 pages for dense "
+                "2-col/math/scanned PDFs, 8 pages for light prose/slides) for documents (> 10 pages) "
+                "using native TOC or chapter heading heuristics. Writes locked idempotent checkpoint.json "
+                "and layout_profile.json inside output_dir."
             ),
             "inputSchema": {
                 "type": "object",
@@ -128,7 +129,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "max_batch_pages": {
                         "type": "integer",
-                        "description": "Maximum pages per batch (default: 12).",
+                        "description": "Maximum pages per batch (omit or 0 for adaptive 6-8 pages/batch).",
                     },
                     "lang": {
                         "type": "string",
@@ -291,7 +292,9 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "name": "merge_document_chapters",
             "title": "Merge Multi-Chapter Document Volume",
             "description": (
-                "Consolidates chapters/*.md and chapters/*.pdf into <doc>_completo.md and <doc>_completo.pdf "
+                "Consolidates chapters/*.md (auto-compiling continuously without artificial mid-article "
+                "page breaks for papers, or batch-compiling chapter PDFs in a single Chrome CDP session "
+                "when workers skipped per-batch compilation) into <doc>_completo.md and <doc>_completo.pdf "
                 "with multilingual Cover + clickable Visual Table of Contents (LINK_GOTO), continuous 1..N "
                 "page numbering, hierarchical H1/H2/H3 PDF bookmarks, and DeviceGray lossless optimization."
             ),
@@ -319,6 +322,11 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                         "type": "string",
                         "enum": ["auto", "preserve", "grayscale", "grayscale-compact"],
                         "description": "Color handling on merged PDF.",
+                    },
+                    "continuous_flow": {
+                        "type": "string",
+                        "enum": ["auto", "true", "false"],
+                        "description": "Compilation flow: 'auto' (continuous without page breaks between batches for papers/reports; chapter breaks for books/manuals), 'true', or 'false'.",
                     },
                     "cover_image": {
                         "type": "string",
@@ -882,14 +890,17 @@ class MCPServerApp:
         if name == "plan_document_batches":
             from .analyzer import plan_pdf_batches
 
+            raw_max_bp = args.get("max_batch_pages")
+            max_bp = int(raw_max_bp) if (raw_max_bp is not None and int(raw_max_bp) > 0) else None
             plan = plan_pdf_batches(
                 pdf_path=args["pdf_path"],
-                max_batch_pages=int(args.get("max_batch_pages", 12)),
+                max_batch_pages=max_bp,
                 output_dir=args.get("output_dir"),
                 lang=str(args.get("lang", "orig")),
             )
+            flow_lbl = "continuous" if plan.get("continuous_flow_recommended") else "chapters"
             summary = (
-                f"Planned {plan['total_batches']} batches (max {plan['max_batch_pages']} pp/batch) for "
+                f"Planned {plan['total_batches']} batches (max {plan['max_batch_pages']} pp/batch, flow={flow_lbl}) for "
                 f"{plan['total_pages']} pages | Done: {plan['done_batches']} | Pending: {plan['pending_batches']} | "
                 f"Layout: {plan['detected_layout_mode']} | Checkpoint: {plan['checkpoint_file']}"
             )
@@ -1033,15 +1044,18 @@ class MCPServerApp:
                 title=args.get("title"),
                 toc_depth=int(args.get("toc_depth", 1)),
                 color_mode=str(args.get("color_mode", "auto")),
+                continuous_flow=args.get("continuous_flow", "auto"),
                 cover_image=args.get("cover_image"),
                 front_matter_md=args.get("front_matter_md"),
                 clean_temp=bool(args.get("clean_temp", True)),
                 data_dir=self.data_dir,
             )
+            flow_lbl = "continuous" if res.get("continuous_flow") else "chapters"
             summary = (
-                f"Merged {res['chapters_merged']} chapters -> {res['merged_pdf']} "
+                f"Merged {res['chapters_merged']} batch(es) [{flow_lbl}] -> {res['merged_pdf']} "
                 f"({res['total_pages']} pages, {res['clickable_toc_links']} clickable TOC links, "
-                f"{res['bookmarks_count']} bookmarks) & {res['merged_markdown']}"
+                f"{res['bookmarks_count']} bookmarks, katex_errors={res.get('total_katex_errors', 0)}, "
+                f"missing_images={res.get('total_missing_images', 0)}) & {res['merged_markdown']}"
             )
             return summary, res
 

@@ -27,6 +27,7 @@ except ImportError:
 
 from .compiler import (
     compress_pdf_grayscale_images,
+    convert_md_batch_cdp,
     convert_md_to_pdf,
     resolve_gray_bits_from_color_mode,
 )
@@ -117,6 +118,83 @@ def _normalize_md_asset_paths_to_root(md_text: str) -> str:
     return out
 
 
+def _strip_layout_comments(md_text: str) -> tuple[str, str | None]:
+    m = re.search(r"<!--\s*layout:\s*([A-Za-z0-9_-]+)\s*-->", md_text)
+    found = m.group(1).strip() if m else None
+    cleaned = re.sub(r"<!--\s*layout:[^>]+-->\s*", "", md_text).strip()
+    return cleaned, found
+
+
+def _logical_chapter_group_key(md_path: Path) -> str:
+    """Groups split sub-batches of the same chapter (`cap_01_part1_pt-BR`, `cap_01_part2_pt-BR` -> `cap_01_pt-BR`)."""
+    return re.sub(r"_part\d+(?=(?:_[A-Za-z-]+)?$)", "", md_path.stem, flags=re.IGNORECASE)
+
+
+def _discover_chapter_md_files(search_dir: Path, clean_suf: str) -> list[Path]:
+    pattern = f"*{clean_suf}.md" if clean_suf else "*.md"
+    md_files = sorted(
+        [
+            f
+            for f in search_dir.glob(pattern)
+            if not f.name.startswith("_") and not f.name.lower().endswith(EXCLUDED_DOC_SUFFIXES)
+        ],
+        key=_natural_sort_key,
+    )
+    if not md_files and clean_suf:
+        md_files = sorted(
+            [
+                f
+                for f in search_dir.glob("*.md")
+                if not f.name.startswith("_") and not f.name.lower().endswith(EXCLUDED_DOC_SUFFIXES)
+            ],
+            key=_natural_sort_key,
+        )
+    return md_files
+
+
+def _resolve_continuous_flow(
+    bdir: Path,
+    continuous_flow: str | bool = "auto",
+) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+    prof_path = bdir / "layout_profile.json"
+    ckpt_path = bdir / "checkpoint.json"
+    prof = read_json_safe(prof_path, default={}) if prof_path.is_file() else {}
+    ckpt = read_json_safe(ckpt_path, default={}) if ckpt_path.is_file() else {}
+    if not isinstance(prof, dict):
+        prof = {}
+    if not isinstance(ckpt, dict):
+        ckpt = {}
+
+    if isinstance(continuous_flow, bool):
+        return continuous_flow, prof, ckpt
+
+    norm = str(continuous_flow or "auto").strip().lower()
+    if norm in ("true", "1", "yes", "continuous"):
+        return True, prof, ckpt
+    if norm in ("false", "0", "no", "chapters"):
+        return False, prof, ckpt
+
+    if "continuous_flow_recommended" in ckpt:
+        return bool(ckpt["continuous_flow_recommended"]), prof, ckpt
+
+    det_mode = str(prof.get("detected_layout_mode", "book"))
+    batches = ckpt.get("batches") if isinstance(ckpt.get("batches"), list) else []
+    has_real_chapters = (
+        bool(ckpt.get("has_native_toc"))
+        or bool(ckpt.get("has_real_chapters"))
+        or any(b.get("chapter_num") is not None for b in batches if isinstance(b, dict))
+    )
+    use_cont = (not has_real_chapters) and det_mode in (
+        "ieee-2col",
+        "paper-2col",
+        "paper-1col",
+        "prose",
+        "report",
+        "datasheet",
+    )
+    return use_cont, prof, ckpt
+
+
 def merge_markdown_chapters(
     book_dir: str | Path,
     output_filename: str | None = None,
@@ -127,6 +205,8 @@ def merge_markdown_chapters(
     cover_image: Path | None = None,
     front_matter_md: Path | None = None,
     toc_depth: int = 1,
+    continuous_flow: bool = False,
+    layout_mode_hint: str | None = None,
 ) -> Path:
     bdir = Path(book_dir).expanduser().resolve()
     chapters_dir = bdir / "chapters"
@@ -139,24 +219,7 @@ def merge_markdown_chapters(
         else ""
     )
     pattern = f"*{clean_suf}.md" if clean_suf else "*.md"
-    md_files = sorted(
-        [
-            f
-            for f in search_dir.glob(pattern)
-            if not f.name.lower().endswith(EXCLUDED_DOC_SUFFIXES)
-        ],
-        key=_natural_sort_key,
-    )
-    if not md_files and clean_suf:
-        # Fallback if chapters were saved without language suffix
-        md_files = sorted(
-            [
-                f
-                for f in search_dir.glob("*.md")
-                if not f.name.lower().endswith(EXCLUDED_DOC_SUFFIXES)
-            ],
-            key=_natural_sort_key,
-        )
+    md_files = _discover_chapter_md_files(search_dir, clean_suf)
 
     if not md_files:
         raise FileNotFoundError(f"No chapter Markdown files found in {search_dir} matching '{pattern}'.")
@@ -171,23 +234,75 @@ def merge_markdown_chapters(
             output_filename = f"{book_name}_completo{suffix}.md"
         out_md_path = bdir / output_filename
 
+    display_book_title = (book_title or book_name.replace("_", " ")).strip()
+    detected_layout: str | None = layout_mode_hint
     toc_entries: list[tuple[int, str, str]] = []
     chapter_contents: list[str] = []
 
-    for idx, f in enumerate(md_files, start=1):
-        content = _normalize_md_asset_paths_to_root(f.read_text(encoding="utf-8").strip())
-        title = extract_chapter_title_from_md(f)
-        anchor = f"section-{idx}"
-        toc_entries.append((1, title, anchor))
+    if continuous_flow:
+        eff_depth = max(toc_depth, 2)
+        anchor_idx = 0
+        for idx, f in enumerate(md_files, start=1):
+            raw_norm = _normalize_md_asset_paths_to_root(f.read_text(encoding="utf-8").strip())
+            clean_body, found_mode = _strip_layout_comments(raw_norm)
+            if detected_layout is None and found_mode:
+                detected_layout = found_mode
 
-        if toc_depth >= 2:
-            for lvl, h_title in extract_headings_from_md(f, max_level=2):
-                if lvl == 2:
-                    toc_entries.append((2, h_title, anchor))
+            headings = extract_headings_from_md(f, max_level=eff_depth)
+            first_anchor = None
+            for lvl, h_title in headings:
+                if lvl <= eff_depth:
+                    anchor_idx += 1
+                    anc = f"section-{anchor_idx}"
+                    if first_anchor is None:
+                        first_anchor = anc
+                    toc_entries.append((lvl, h_title, anc))
 
-        page_break = '<div style="page-break-before: always;"></div>\n\n' if idx > 1 else ""
-        tagged_content = f'{page_break}<div id="{anchor}"></div>\n\n{content}'
-        chapter_contents.append(tagged_content)
+            if first_anchor:
+                chapter_contents.append(f'<div id="{first_anchor}"></div>\n\n{clean_body}')
+            elif idx == 1:
+                anchor_idx += 1
+                anc = f"section-{anchor_idx}"
+                toc_entries.append((1, display_book_title, anc))
+                chapter_contents.append(f'<div id="{anc}"></div>\n\n{clean_body}')
+            else:
+                chapter_contents.append(clean_body)
+    else:
+        # Group multi-part batches (`cap_01_part1`, `cap_01_part2`) into logical chapters
+        logical_groups: list[tuple[str, list[Path]]] = []
+        group_index_map: dict[str, int] = {}
+        for f in md_files:
+            gkey = _logical_chapter_group_key(f)
+            if gkey in group_index_map:
+                logical_groups[group_index_map[gkey]][1].append(f)
+            else:
+                group_index_map[gkey] = len(logical_groups)
+                logical_groups.append((gkey, [f]))
+
+        for idx, (_gkey, parts) in enumerate(logical_groups, start=1):
+            part_bodies: list[str] = []
+            for pf in parts:
+                raw_norm = _normalize_md_asset_paths_to_root(pf.read_text(encoding="utf-8").strip())
+                clean_body, found_mode = _strip_layout_comments(raw_norm)
+                if detected_layout is None and found_mode:
+                    detected_layout = found_mode
+                if clean_body:
+                    part_bodies.append(clean_body)
+
+            title = extract_chapter_title_from_md(parts[0])
+            anchor = f"section-{idx}"
+            toc_entries.append((1, title, anchor))
+
+            if toc_depth >= 2:
+                for pf in parts:
+                    for lvl, h_title in extract_headings_from_md(pf, max_level=2):
+                        if lvl == 2:
+                            toc_entries.append((2, h_title, anchor))
+
+            joined_chapter = "\n\n".join(part_bodies)
+            page_break = '<div style="page-break-before: always;"></div>\n\n' if idx > 1 else ""
+            tagged_content = f'{page_break}<div id="{anchor}"></div>\n\n{joined_chapter}'
+            chapter_contents.append(tagged_content)
 
     toc_heading = labels["toc_heading"]
     toc_md = [f"# {toc_heading}\n"]
@@ -198,8 +313,9 @@ def merge_markdown_chapters(
             toc_md.append(f"  - [{title}](#{anchor})")
     toc_block = "\n".join(toc_md) + '\n\n<div style="page-break-before: always;"></div>\n\n'
 
-    display_book_title = (book_title or book_name.replace("_", " ")).strip()
     header_parts: list[str] = []
+    if detected_layout:
+        header_parts.append(f"<!-- layout: {detected_layout} -->\n")
     if cover_image is not None and cover_image.is_file():
         try:
             rel_cover = cover_image.resolve().relative_to(bdir.resolve()).as_posix()
@@ -208,7 +324,8 @@ def merge_markdown_chapters(
         header_parts.append(f"![{labels['cover_bookmark']} — {display_book_title}]({rel_cover})\n")
         header_parts.append('<div style="page-break-before: always;"></div>\n')
 
-    header_parts.append(f"# {display_book_title}\n")
+    if not continuous_flow:
+        header_parts.append(f"# {display_book_title}\n")
 
     if front_matter_md is not None and front_matter_md.is_file():
         fm_txt = _normalize_md_asset_paths_to_root(front_matter_md.read_text(encoding="utf-8").strip())
@@ -594,6 +711,7 @@ def merge_pdf_chapters(
     cover_image: Path | None = None,
     front_matter_md: Path | None = None,
     toc_depth: int = 1,
+    continuous_flow: bool = False,
     data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     if pymupdf is None:
@@ -604,17 +722,24 @@ def merge_pdf_chapters(
     search_dir = chapters_dir if chapters_dir.is_dir() else bdir
     labels = get_i18n_labels(ui_lang or lang_suffix)
 
+    prof_path = bdir / "layout_profile.json"
+    prof = read_json_safe(prof_path, default={}) if prof_path.is_file() else {}
+    if not isinstance(prof, dict):
+        prof = {}
+
     clean_suf = (
         lang_suffix.strip()
         if (lang_suffix and lang_suffix.strip().lower() not in ("orig", "original", "auto", "none"))
         else ""
     )
-    pattern = f"*{clean_suf}.pdf" if clean_suf else "*.pdf"
+    md_files = _discover_chapter_md_files(search_dir, clean_suf)
+
+    pdf_pattern = f"*{clean_suf}.pdf" if clean_suf else "*.pdf"
     pdf_files = sorted(
         [
             f
-            for f in search_dir.glob(pattern)
-            if not f.name.lower().endswith(EXCLUDED_PDF_SUFFIXES)
+            for f in search_dir.glob(pdf_pattern)
+            if not f.name.startswith("_") and not f.name.lower().endswith(EXCLUDED_PDF_SUFFIXES)
         ],
         key=_natural_sort_key,
     )
@@ -623,13 +748,15 @@ def merge_pdf_chapters(
             [
                 f
                 for f in search_dir.glob("*.pdf")
-                if not f.name.lower().endswith(EXCLUDED_PDF_SUFFIXES)
+                if not f.name.startswith("_") and not f.name.lower().endswith(EXCLUDED_PDF_SUFFIXES)
             ],
             key=_natural_sort_key,
         )
 
-    if not pdf_files:
-        raise FileNotFoundError(f"No chapter PDF files found in {search_dir} matching '{pattern}'.")
+    if not md_files and not pdf_files:
+        raise FileNotFoundError(
+            f"No chapter Markdown or PDF files found in {search_dir} matching suffix '{clean_suf}'."
+        )
 
     book_name = bdir.name
     display_book_title = (book_title or book_name.replace("_", " ")).strip()
@@ -642,61 +769,6 @@ def merge_pdf_chapters(
             output_filename = f"{book_name}_completo{suffix}.pdf"
         out_pdf_path = bdir / output_filename
 
-    chapter_infos: list[dict[str, Any]] = []
-    rel_page_cursor = 1
-    ref_page_rect = pymupdf.Rect(0, 0, 595.28, 841.89)
-
-    for idx_f, f in enumerate(pdf_files):
-        corresponding_md = f.with_suffix(".md")
-        title = (
-            extract_chapter_title_from_md(corresponding_md)
-            if corresponding_md.is_file()
-            else f.stem.replace("_", " ").title()
-        )
-        md_headings = extract_headings_from_md(corresponding_md, max_level=3) if corresponding_md.is_file() else []
-
-        with pymupdf.open(f) as doc_ch:
-            ch_pages = len(doc_ch)
-            if idx_f == 0 and ch_pages > 0:
-                ref_page_rect = pymupdf.Rect(doc_ch[0].rect)
-            located_headings = _locate_headings_in_chapter_pdf(doc_ch, md_headings)
-            existing_sub_toc = doc_ch.get_toc(simple=False) or []
-
-        chapter_infos.append(
-            {
-                "pdf_path": f,
-                "title": title,
-                "pages": ch_pages,
-                "start_page": rel_page_cursor,
-                "located_headings": located_headings,
-                "existing_sub_toc": existing_sub_toc,
-            }
-        )
-        rel_page_cursor += ch_pages
-
-    # Build layout_profile aligned to actual chapter PDF dimensions
-    prof_path = bdir / "layout_profile.json"
-    prof = read_json_safe(prof_path, default={}) if prof_path.is_file() else {}
-    ref_w_mm = round(float(ref_page_rect.width) * 25.4 / 72.0, 1)
-    ref_h_mm = round(float(ref_page_rect.height) * 25.4 / 72.0, 1)
-    toc_prof = {
-        **prof,
-        "page_width_mm": ref_w_mm,
-        "page_height_mm": ref_h_mm,
-        "orientation": "landscape" if ref_w_mm > ref_h_mm * 1.05 else "portrait",
-        "mirror_geometry": True,
-    }
-
-    toc_rows: list[dict[str, Any]] = []
-    for ch in chapter_infos:
-        toc_rows.append({"level": 1, "title": ch["title"], "rel_page": ch["start_page"]})
-        if toc_depth >= 2:
-            for lvl, h_title, rel_p in ch["located_headings"]:
-                if lvl == 2:
-                    toc_rows.append(
-                        {"level": 2, "title": h_title, "rel_page": ch["start_page"] + rel_p - 1}
-                    )
-
     cover_pages = 1 if (cover_image is not None and cover_image.is_file()) else 0
     front_pdf_path: Path | None = None
     front_pages = 0
@@ -705,10 +777,183 @@ def merge_pdf_chapters(
     clickable_links_added = 0
     total_merged_pages = 0
     bookmarks_count = 0
+    total_katex_errors = 0
+    total_missing_images = 0
+    batches_consolidated = len(md_files) if md_files else len(pdf_files)
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="st_merge_toc_")
     try:
         tmp_dir = Path(tmp_ctx.name)
+        chapter_infos: list[dict[str, Any]] = []
+        rel_page_cursor = 1
+        ref_page_rect = pymupdf.Rect(0, 0, 595.28, 841.89)
+        toc_rows: list[dict[str, Any]] = []
+
+        if continuous_flow and md_files:
+            # Continuous single-pass body compilation: zero artificial page breaks between batches!
+            body_chunks: list[str] = []
+            detected_layout: str | None = None
+            for f in md_files:
+                raw_norm = _normalize_md_asset_paths_to_root(f.read_text(encoding="utf-8").strip())
+                clean_body, found_mode = _strip_layout_comments(raw_norm)
+                if detected_layout is None and found_mode:
+                    detected_layout = found_mode
+                if clean_body:
+                    body_chunks.append(clean_body)
+
+            resolved_layout = detected_layout or str(prof.get("detected_layout_mode", "paper-2col"))
+            cont_md_path = tmp_dir / "_continuous_body.md"
+            cont_pdf_path = tmp_dir / "_continuous_body.pdf"
+            cont_md_path.write_text(
+                f"<!-- layout: {resolved_layout} -->\n\n" + "\n\n".join(body_chunks) + "\n",
+                encoding="utf-8",
+            )
+
+            comp_rep = convert_md_to_pdf(
+                cont_md_path,
+                cont_pdf_path,
+                layout=resolved_layout,
+                no_page_numbers=True,
+                color_mode="preserve",
+                asset_base_dir=bdir,
+                layout_profile=prof,
+                data_dir=data_dir,
+            )
+            total_katex_errors += int(comp_rep.get("katex_errors_count", 0))
+            total_missing_images += int(comp_rep.get("missing_images_count", 0))
+
+            md_headings = extract_headings_from_md(cont_md_path, max_level=3)
+            if not md_headings:
+                md_headings = [(1, display_book_title)]
+
+            with pymupdf.open(cont_pdf_path) as doc_body:
+                body_pages = len(doc_body)
+                if body_pages > 0:
+                    ref_page_rect = pymupdf.Rect(doc_body[0].rect)
+                located_headings = _locate_headings_in_chapter_pdf(doc_body, md_headings)
+
+            chapter_infos.append(
+                {
+                    "pdf_path": cont_pdf_path,
+                    "title": display_book_title,
+                    "pages": body_pages,
+                    "start_page": 1,
+                    "located_headings": located_headings,
+                    "existing_sub_toc": [],
+                }
+            )
+
+            eff_toc_depth = max(toc_depth, 2)
+            for lvl, h_title, rel_p in located_headings:
+                if lvl == 1 or (lvl == 2 and eff_toc_depth >= 2):
+                    toc_rows.append({"level": lvl, "title": h_title, "rel_page": rel_p})
+            if not toc_rows:
+                toc_rows.append({"level": 1, "title": display_book_title, "rel_page": 1})
+        else:
+            # Chaptered mode: stitch multi-part chapters & batch-compile any missing PDFs in 1 CDP session
+            resolved_chapters: list[tuple[Path, Path]] = []
+            if md_files:
+                logical_groups: list[tuple[str, list[Path]]] = []
+                group_index_map: dict[str, int] = {}
+                for f in md_files:
+                    gkey = _logical_chapter_group_key(f)
+                    if gkey in group_index_map:
+                        logical_groups[group_index_map[gkey]][1].append(f)
+                    else:
+                        group_index_map[gkey] = len(logical_groups)
+                        logical_groups.append((gkey, [f]))
+
+                compile_jobs: list[tuple[str | Path, str | Path | None]] = []
+                for gkey, parts in logical_groups:
+                    if len(parts) == 1:
+                        src_md = parts[0]
+                        target_pdf = src_md.with_suffix(".pdf")
+                        if (not target_pdf.is_file()) or (target_pdf.stat().st_mtime < src_md.stat().st_mtime):
+                            compile_jobs.append((src_md, target_pdf))
+                        resolved_chapters.append((src_md, target_pdf))
+                    else:
+                        part_bodies = []
+                        first_mode: str | None = None
+                        for pf in parts:
+                            raw_norm = _normalize_md_asset_paths_to_root(pf.read_text(encoding="utf-8").strip())
+                            clean_body, found_mode = _strip_layout_comments(raw_norm)
+                            if first_mode is None and found_mode:
+                                first_mode = found_mode
+                            if clean_body:
+                                part_bodies.append(clean_body)
+                        hdr = f"<!-- layout: {first_mode} -->\n\n" if first_mode else ""
+                        stitched_md = tmp_dir / f"_{gkey}.md"
+                        stitched_md.write_text(hdr + "\n\n".join(part_bodies) + "\n", encoding="utf-8")
+                        target_pdf = search_dir / f"{gkey}.pdf"
+                        compile_jobs.append((stitched_md, target_pdf))
+                        resolved_chapters.append((stitched_md, target_pdf))
+
+                if compile_jobs:
+                    batch_reps = convert_md_batch_cdp(
+                        jobs=compile_jobs,
+                        layout="auto",
+                        no_page_numbers=True,
+                        color_mode="preserve",
+                        asset_base_dir=bdir,
+                        layout_profile=prof,
+                        data_dir=data_dir,
+                    )
+                    total_katex_errors += sum(int(r.get("katex_errors_count", 0)) for r in batch_reps)
+                    total_missing_images += sum(int(r.get("missing_images_count", 0)) for r in batch_reps)
+            else:
+                for pf in pdf_files:
+                    resolved_chapters.append((pf.with_suffix(".md"), pf))
+
+            for idx_f, (corresponding_md, f) in enumerate(resolved_chapters):
+                title = (
+                    extract_chapter_title_from_md(corresponding_md)
+                    if corresponding_md.is_file()
+                    else f.stem.replace("_", " ").title()
+                )
+                md_headings = (
+                    extract_headings_from_md(corresponding_md, max_level=3)
+                    if corresponding_md.is_file()
+                    else []
+                )
+
+                with pymupdf.open(f) as doc_ch:
+                    ch_pages = len(doc_ch)
+                    if idx_f == 0 and ch_pages > 0:
+                        ref_page_rect = pymupdf.Rect(doc_ch[0].rect)
+                    located_headings = _locate_headings_in_chapter_pdf(doc_ch, md_headings)
+                    existing_sub_toc = doc_ch.get_toc(simple=False) or []
+
+                chapter_infos.append(
+                    {
+                        "pdf_path": f,
+                        "title": title,
+                        "pages": ch_pages,
+                        "start_page": rel_page_cursor,
+                        "located_headings": located_headings,
+                        "existing_sub_toc": existing_sub_toc,
+                    }
+                )
+                rel_page_cursor += ch_pages
+
+            for ch in chapter_infos:
+                toc_rows.append({"level": 1, "title": ch["title"], "rel_page": ch["start_page"]})
+                if toc_depth >= 2:
+                    for lvl, h_title, rel_p in ch["located_headings"]:
+                        if lvl == 2:
+                            toc_rows.append(
+                                {"level": 2, "title": h_title, "rel_page": ch["start_page"] + rel_p - 1}
+                            )
+
+        # Build layout_profile aligned to actual chapter PDF dimensions
+        ref_w_mm = round(float(ref_page_rect.width) * 25.4 / 72.0, 1)
+        ref_h_mm = round(float(ref_page_rect.height) * 25.4 / 72.0, 1)
+        toc_prof = {
+            **prof,
+            "page_width_mm": ref_w_mm,
+            "page_height_mm": ref_h_mm,
+            "orientation": "landscape" if ref_w_mm > ref_h_mm * 1.05 else "portrait",
+            "mirror_geometry": True,
+        }
 
         if front_matter_md is not None and front_matter_md.is_file():
             front_pdf_path = tmp_dir / "_front_matter.pdf"
@@ -820,11 +1065,15 @@ def merge_pdf_chapters(
 
     return {
         "merged_pdf": str(out_pdf_path),
-        "chapters_merged": len(chapter_infos),
+        "chapters_merged": batches_consolidated,
+        "logical_sections_compiled": len(chapter_infos),
+        "continuous_flow": continuous_flow,
         "total_pages": total_merged_pages,
         "toc_pages": toc_page_count,
         "clickable_toc_links": clickable_links_added,
         "bookmarks_count": bookmarks_count,
+        "total_katex_errors": total_katex_errors,
+        "total_missing_images": total_missing_images,
         "gray_stats": gray_stats,
     }
 
@@ -839,6 +1088,7 @@ def merge_document_volume(
     continuous_page_numbers: bool = True,
     cover_image: str | Path | None = None,
     front_matter_md: str | Path | None = None,
+    continuous_flow: str | bool = "auto",
     clean_temp: bool = True,
     data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -847,6 +1097,7 @@ def merge_document_volume(
     if not bdir.is_dir():
         raise FileNotFoundError(f"Document output directory not found: {bdir}")
 
+    use_continuous, prof, _ckpt = _resolve_continuous_flow(bdir, continuous_flow=continuous_flow)
     cover_p = Path(cover_image).expanduser().resolve() if cover_image else None
     front_p = Path(front_matter_md).expanduser().resolve() if front_matter_md else None
 
@@ -858,6 +1109,8 @@ def merge_document_volume(
         cover_image=cover_p,
         front_matter_md=front_p,
         toc_depth=toc_depth,
+        continuous_flow=use_continuous,
+        layout_mode_hint=prof.get("detected_layout_mode") if isinstance(prof, dict) else None,
     )
     pdf_report = merge_pdf_chapters(
         bdir,
@@ -870,6 +1123,7 @@ def merge_document_volume(
         cover_image=cover_p,
         front_matter_md=front_p,
         toc_depth=toc_depth,
+        continuous_flow=use_continuous,
         data_dir=data_dir,
     )
 

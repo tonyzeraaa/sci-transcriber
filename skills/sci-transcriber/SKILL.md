@@ -20,11 +20,11 @@ Prefira **sempre** as ferramentas MCP abaixo (nunca monte comandos shell/PowerSh
 | :--- | :--- |
 | `open_transcriber_panel` | Abre/atualiza o painel visual **Sci-Transcriber Studio** (MCP App) no painel lateral. Use quando o usuário pedir para abrir o painel/interface ou escolher configurações visualmente. |
 | `inspect_pdf` | Raio-X instantâneo (`<0,2s`, zero tokens): classifica o gênero/layout (`ieee-2col`, `paper-2col`, `paper-1col`, `book`, `prose`, `manual`, `datasheet`, `report`, `slides`), mede geometria real em mm, cores, matemática, modo digital/scan e capítulos TOC. |
-| `plan_document_batches` | Para livros/documentos extensos (`> 16` páginas): divide em lotes seguros `<= 12` páginas via TOC/heurística e grava `checkpoint.json` + `layout_profile.json`. |
-| `analyze_pdf_batch` | Pré-processa um lote na CPU: gera mosaicos 2×2 (`contact_sheet_XX.jpg`), extrai texto/OCR, recorta figuras 300 DPI em `assets/`, injeta o glossário técnico ativo e grava `draft_skeleton.md` em `<output_dir>/.temp/<batch_id>/`. |
+| `plan_document_batches` | Para artigos médios/longos e livros (`> 8–10` páginas): divide em lotes ágeis adaptativos (`6` págs. em 2 colunas/matemática/scan; `8` págs. em prosa/slides) via TOC/heurística e grava `checkpoint.json` + `layout_profile.json`. |
+| `analyze_pdf_batch` | Pré-processa um lote na CPU: gera mosaicos 2×2 (`contact_sheet_XX.jpg`), extrai texto/OCR, funde e recorta figuras compostas 300 DPI (com painéis e eixos) em `assets/`, injeta o glossário técnico ativo e grava `draft_skeleton.md` em `<output_dir>/.temp/<batch_id>/`. |
 | `validate_markdown` | Valida o `.md` antes da compilação: checa `$`/`$$`/chaves LaTeX (ignorando código e moedas), imagens ausentes, proibição de base64 e alertas de omissão de texto. |
 | `compile_markdown_pdf` | Compila um ou vários `.md` em PDF 100% offline via KaTeX + Chrome/Edge CDP, aplicando o **Motor Camaleão**, checando `.katex-error` ao vivo, preservando cores quando apropriado e limpando `.temp/<batch_id>/` se `cleanup_temp_dir` for informado. |
-| `merge_document_chapters` | Consolida `chapters/*.md` e `chapters/*.pdf` em `<doc>_completo.md` e `<doc>_completo.pdf` com Capa + Sumário clicável multilíngue (`LINK_GOTO`), paginação contínua `1..N` e Bookmarks `H1/H2/H3`. |
+| `merge_document_chapters` | Consolida `chapters/*.md` em `<doc>_completo.md` e `<doc>_completo.pdf` (compilando artigos em fluxo contínuo sem quebras de página artificiais entre lotes, ou compilando capítulos de livros numa única sessão Chrome CDP) com Capa + Sumário clicável multilíngue (`LINK_GOTO`), paginação contínua `1..N` e Bookmarks `H1/H2/H3`. |
 | `extract_figures_catalog` | **Modo 2 (Zero Tokens)**: extrai todas as figuras/diagramas em alta resolução (via rápida sem rasterização em PDFs digitais + legendas espaciais) e gera `assets/`, `figuras.md` e `figuras.pdf`. |
 | `extract_tables_csv` | **Modo 4**: extração dupla (grades + tabelas científicas `booktabs` sem linhas verticais) para `.csv` (`utf-8-sig`, separador `,` ou `;`) em `tables/` + `tabelas.md`. |
 | `export_formula_sheet_tex` | **Modo 3**: converte `formulas.md` em documento LaTeX compilável `formulas.tex` pronto para Overleaf/`pdflatex`. |
@@ -52,22 +52,30 @@ Prefira **sempre** as ferramentas MCP abaixo (nunca monte comandos shell/PowerSh
 
 ### Modo 1 — Documento Completo Fiel (Artigos, Livros, Manuais, Slides, Listas)
 
-#### Documentos Curtos / Médios (`<= 16` páginas) — Protocolo "Zero-Loop / One-Shot"
+#### Documentos Curtos (`<= 8` páginas em 2 colunas/matemática, ou `<= 10` páginas em prosa simples) — Protocolo "Zero-Loop / One-Shot"
 1. **Passo 1 (Pré-processar na CPU)**: chame `analyze_pdf_batch(pdf_path=..., output_dir=..., pages=..., mode="full", layout_override=...)`.
    - *(Opcional antes: `inspect_pdf` se precisar confirmar gênero/páginas).*
-2. **Passo 2 (Leitura em 1 Turno Paralelo)**: chame `read_file` simultaneamente em `draft_skeleton_md` e em todos os `contact_sheets` retornados. **Não leia figuras individuais em `assets/` uma por uma.**
+2. **Passo 2 (Leitura em 1 Turno Paralelo)**: chame `read_file` simultaneamente em `draft_skeleton_md` e em todos os `contact_sheets` retornados. **Não leia figuras individuais em `assets/` uma por uma** (figuras compostas multi-painel já são fundidas automaticamente em 300 DPI).
 3. **Passo 3 (Escrita Direta do `.md`)**: escreva o Markdown limpo (com `<!-- layout: ... -->` no topo, LaTeX corrigido olhando os mosaicos, tabelas reconstruídas e links relativos `assets/...`) de uma só vez usando `write_file`.
 4. **Passo 4 (Validar e Compilar)**:
    - Chame `validate_markdown(md_path=..., draft_skeleton_path=...)`. Se houver erros de LaTeX ou imagem ausente, corrija imediatamente antes de compilar.
    - Chame `compile_markdown_pdf(md_paths=[...], layout=..., color_mode=..., mirror_geometry=..., cleanup_temp_dir=<temp_dir>)`.
    - Assim que `total_missing_images == 0` e `total_katex_errors == 0`, entregue o resultado com links clicáveis!
 
-#### Livros e Documentos Extensos (`> 16` páginas) — Paralelismo com `chapter-worker`
-1. Chame `plan_document_batches(pdf_path=..., output_dir=..., max_batch_pages=12, lang=...)` para gerar `checkpoint.json` e `layout_profile.json`.
-2. Despache lotes pendentes em paralelo usando o subagente **`chapter-worker`** (via `invoke_subagent(TypeName="chapter-worker", ...)`, 2–4 lotes simultâneos por vez). Cada worker recebe: `pdf_path`, `output_dir`, `checkpoint_path`, `batch_id`, `pages`, `fig_prefix`, `target_md_path`, idioma e layout.
-   - Dentro de `chapters/*.md`, use sempre links `../assets/...` (o `merge_document_chapters` normaliza para `assets/...` ao gerar o volume unificado).
-   - Passe `no_page_numbers=true` ao compilar capítulos individuais que serão consolidados.
-3. Ao finalizar todos os lotes pendentes, chame `merge_document_chapters(book_dir=..., lang=..., title=..., color_mode=..., clean_temp=true)`.
+#### Artigos Médios/Longos e Livros (`> 8` páginas) — Paralelismo Ágil com Workers Enxutos (`sci-batch-worker`)
+1. Chame `plan_document_batches(pdf_path=..., output_dir=..., lang=...)` (sem fixar 12 páginas: o planejador dimensiona automaticamente **6 páginas/lote** para artigos em 2 colunas, matemática densa ou scans, e **8 páginas/lote** para prosa/slides, mantendo `draft_skeleton.md` `< 800` linhas para leitura em 1 turno).
+2. Na mesma chamada (ou logo antes de despachar os lotes), registre uma única vez o subagente enxuto **`sci-batch-worker`** via `define_subagent`:
+   - `Name`: `"sci-batch-worker"`
+   - `EnableMCPTools`: `true` (garante acesso nativo a `call_mcp_tool` sem erros de registro estático)
+   - `EnableWriteTools`: `true`
+   - `EnableSubagentTools`: `false`
+   - `SystemPrompt`: protocolo enxuto de 4 passos (`analyze_pdf_batch` → `read_file` paralelo em `draft_skeleton_md` + `contact_sheets` → `write_file` único em `chapters/*.md` com `../assets/...` → `validate_markdown` + `mark_batch_done` em paralelo, **sem** chamar `compile_markdown_pdf` nem ler `SKILL.md` ou figuras individuais em `assets/`). Isso economiza ~18k tokens de prompt base por worker em relação a `TypeName="self"`.
+3. Despache os lotes pendentes em paralelo com `invoke_subagent(TypeName="sci-batch-worker", ...)` (**4 a 6 workers simultâneos** por onda). Cada worker recebe: `pdf_path`, `output_dir`, `checkpoint_path`, `batch_id`, `pages`, `fig_prefix`, `target_md_path`, idioma e layout.
+   - **Não peça aos workers para chamar `compile_markdown_pdf` individualmente**: pular a compilação por lote economiza turnos, evita múltiplas instâncias concorrentes do Chrome Headless e permite compilação contínua perfeita na etapa final.
+4. Ao finalizar todos os lotes pendentes, chame `merge_document_chapters(book_dir=..., lang=..., title=..., color_mode=..., continuous_flow="auto", clean_temp=true)`:
+   - Em artigos/relatórios contínuos (`continuous_flow="auto"` → `true`), o consolidador une e compila todos os `chapters/*.md` em **fluxo contínuo único** (zero quebras de página artificiais entre lotes de 6 páginas) com sumário clicável das seções reais.
+   - Em livros/manuais com capítulos (`continuous_flow="auto"` → `false`), costura automaticamente partes do mesmo capítulo (`_part1`, `_part2`) e compila todos os capítulos numa única sessão Chrome CDP (`<0,5s`/capítulo).
+   - Confira `total_katex_errors == 0` e `total_missing_images == 0` no retorno do merge e entregue os links clicáveis!
 
 ---
 
